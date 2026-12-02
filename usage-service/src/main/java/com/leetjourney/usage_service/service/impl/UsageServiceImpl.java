@@ -4,13 +4,16 @@ import com.influxdb.client.InfluxDBClient;
 import com.influxdb.client.QueryApi;
 import com.influxdb.client.domain.WritePrecision;
 import com.influxdb.client.write.Point;
+import com.influxdb.query.FluxRecord;
 import com.influxdb.query.FluxTable;
 import com.leetjourney.kafka.event.AlertingEvent;
 import com.leetjourney.kafka.event.EnergyUsageEvent;
 import com.leetjourney.usage_service.client.DeviceClient;
 import com.leetjourney.usage_service.client.UserClient;
 import com.leetjourney.usage_service.dto.DeviceDto;
+import com.leetjourney.usage_service.dto.UsageDto;
 import com.leetjourney.usage_service.dto.UserDto;
+import com.leetjourney.usage_service.model.Device;
 import com.leetjourney.usage_service.model.DeviceEnergy;
 import com.leetjourney.usage_service.service.UsageService;
 import lombok.extern.slf4j.Slf4j;
@@ -21,10 +24,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 import java.util.stream.Collectors;
 
 @Service
@@ -84,19 +84,7 @@ public class UsageServiceImpl implements UsageService {
         kafkaTemplate.send("energy-alerts", alertingEvent);
     }
 
-    private List<FluxTable> queryForTables() {
-        final Instant now = Instant.now();
-        final Instant oneHourAgo = now.minusSeconds(3600);
-
-        String fluxQuery = String.format("""
-                from(bucket: "%s")
-                    |> range(start: time(v: "%s"), stop: time(v: "%s"))
-                    |> filter(fn: (r) => r["_measurement"] == "energy_usage")
-                    |> filter(fn: (r) => r["_field"] == "energyConsumed")
-                    |> group(columns: ["deviceId"])
-                    |> sum(column: "_value")
-                """, influxBucket, oneHourAgo.toString(), now);
-
+    private List<FluxTable> queryForTables(String fluxQuery) {
         // Send query to Influx
         QueryApi queryApi = influxDBClient.getQueryApi();
         return queryApi.query(fluxQuery, influxOrg);
@@ -206,7 +194,20 @@ public class UsageServiceImpl implements UsageService {
     @Override
     @Scheduled(cron = "*/10 * * * * *")
     public void aggregateDeviceEnergyUsage() {
-        List<FluxTable> tables = queryForTables();
+        final Instant now = Instant.now();
+        final Instant oneHourAgo = now.minusSeconds(3600);
+
+        String fluxQuery = String.format("""
+                from(bucket: "%s")
+                    |> range(start: time(v: "%s"), stop: time(v: "%s"))
+                    |> filter(fn: (r) => r["_measurement"] == "energy_usage")
+                    |> filter(fn: (r) => r["_field"] == "energyConsumed")
+                    |> group(columns: ["deviceId"])
+                    |> sum(column: "_value")
+                """, influxBucket, oneHourAgo.toString(), now);
+
+        // Send query to Influx
+        List<FluxTable> tables = queryForTables(fluxQuery);
 
         // Consolidate incoming data into our own model
         List<DeviceEnergy> deviceEnergies = consolidateData(tables);
@@ -224,5 +225,131 @@ public class UsageServiceImpl implements UsageService {
 
         // Check thresholds against aggregated usage
         checkThresholds(userDeviceEnergyMap, userThresholdMap, userEmailMap);
+    }
+
+    private List<Device> getAllDevicesForUser(Long userId) {
+        final List<DeviceDto> deviceDtos = deviceClient.getAllDevicesForUser(userId);
+
+        final List<Device> devices = new ArrayList<>();
+        for (DeviceDto deviceDto : deviceDtos) {
+            devices.add(Device.builder()
+                    .id(deviceDto.id())
+                    .name(deviceDto.name())
+                    .type(deviceDto.type())
+                    .location(deviceDto.location())
+                    .userId(deviceDto.userId())
+                    .build());
+        }
+
+        return devices;
+    }
+
+    @Override
+    public UsageDto getXDaysUsageForUser(Long userId, int days) {
+        log.info("Getting usage for user ID {} over past {} days", userId, days);
+
+        // Query InfluxDB to find out which devices belong to a given user ID
+        final List<Device> devices = getAllDevicesForUser(userId);
+
+        if (devices.isEmpty()) {
+            return UsageDto.builder()
+                    .userId(userId)
+                    .devices(null)
+                    .build();
+        }
+
+        // Build a set of device IDs to filter on Flux query
+        List<String> deviceIdStrings = devices.stream()
+                .map(Device::getId)
+                .filter(Objects::nonNull)
+                .map(String::valueOf)
+                .toList();
+
+        final Instant now = Instant.now();
+        final Instant start = now.minusSeconds((long) days * 24 * 3600);
+
+        // Build device filter: r["deviceId"] == "1" or r["deviceId"] == "2"
+        final String deviceFilter = deviceIdStrings.stream()
+                .map(idStr -> String.format("r[\"deviceId\"] == \"%s\"", idStr))
+                .collect(Collectors.joining(" or "));
+
+        String fluxQuery = String.format("""
+                from(bucket: %s)
+                    |> range(start: time(v: "%s"), stop: time(v: "%s"))
+                    |> filter(fn: (r) => r["_measurement"] == "energy_usage")
+                    |> filter(fn: (r) => r["_field"] == "energyConsumed")
+                    |> filter(fn: (r) => %s)
+                    |> group(columns: ["deviceId"])
+                    |> sum(column: "_value")
+                """, influxBucket, start.toString(), now, deviceFilter);
+
+        final Map<Long, Double> aggregatedMap = new HashMap<>();
+
+        try {
+            List<FluxTable> tables = queryForTables(fluxQuery);
+
+            for (FluxTable table : tables) {
+                for (FluxRecord record : table.getRecords()) {
+                    Object deviceIdObj = record.getValueByKey("deviceId");
+                    String deviceIdStr = deviceIdObj == null ? null : deviceIdObj.toString();
+
+                    if (deviceIdStr == null) {
+                        continue;
+                    }
+
+                    Double energyConsumed = record.getValueByKey("_value") instanceof Number
+                            ? ((Number) record.getValueByKey("_value")).doubleValue()
+                            : 0.0;
+
+                    try {
+                        Long deviceId = Long.valueOf(deviceIdStr);
+                        Double aggregatedValue = aggregatedMap.getOrDefault(deviceId, 0.0) + energyConsumed;
+                        aggregatedMap.put(deviceId, aggregatedValue);
+                    } catch (NumberFormatException e) {
+                        log.warn("Failed to parse device ID from Flux record: {}", deviceIdStr);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.error("Failed to query InfluxDB for user {} usage over {} days: {}",
+                    userId, days, e.getMessage());
+
+            // Set aggregatedConsumption to 0.0 on error
+            devices.forEach(d -> d.setEnergyConsumed(0.0));
+
+            // TODO: Convert Device list to DeviceDto list (use mapper class)
+
+            return UsageDto.builder()
+                    .userId(userId)
+                    .devices(null)
+                    .build();
+        }
+
+        // Populate aggregated energy consumed per device
+        for (Device device : devices) {
+            if (device == null || device.getId() == null) {
+                continue;
+            }
+
+            device.setEnergyConsumed(aggregatedMap.getOrDefault(device.getId(), 0.0));
+        }
+
+        log.info("Aggregated energy consumption for user ID {}: {}", userId, aggregatedMap);
+
+        final List<DeviceDto> resultDevices = devices.stream()
+                .map(d -> DeviceDto.builder()
+                        .id(d.getId())
+                        .name(d.getName())
+                        .type(d.getType())
+                        .location(d.getLocation())
+                        .userId(d.getUserId())
+                        .energyConsumed(d.getEnergyConsumed())
+                        .build())
+                .toList();
+
+        return UsageDto.builder()
+                .userId(userId)
+                .devices(resultDevices)
+                .build();
     }
 }
