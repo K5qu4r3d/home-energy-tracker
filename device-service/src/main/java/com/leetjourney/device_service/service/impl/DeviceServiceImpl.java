@@ -8,6 +8,8 @@ import com.leetjourney.device_service.repository.DeviceRepository;
 import com.leetjourney.device_service.service.DeviceService;
 import org.springframework.stereotype.Service;
 
+import java.util.List;
+
 @Service
 public class DeviceServiceImpl implements DeviceService {
     private final DeviceRepository deviceRepository;
@@ -59,5 +61,13 @@ public class DeviceServiceImpl implements DeviceService {
         }
 
         deviceRepository.deleteById(id);
+    }
+
+    @Override
+    public List<DeviceDto> getAllDevicesByUserId(Long userId) {
+        List<Device> devices = deviceRepository.findAllByUserId(userId);
+        return devices.stream()
+                .map(deviceMapper::toDto)
+                .toList();
     }
 }
