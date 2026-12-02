@@ -1,11 +1,9 @@
 package com.leetjourney.alert_service.service.impl;
 
-import com.leetjourney.alert_service.entity.Device;
-import com.leetjourney.alert_service.entity.User;
-import com.leetjourney.alert_service.exception.DeviceNotFoundException;
-import com.leetjourney.alert_service.exception.UserNotFoundException;
-import com.leetjourney.alert_service.repository.DeviceRepository;
-import com.leetjourney.alert_service.repository.UserRepository;
+import com.leetjourney.alert_service.client.DeviceClient;
+import com.leetjourney.alert_service.client.UserClient;
+import com.leetjourney.alert_service.dto.DeviceDto;
+import com.leetjourney.alert_service.dto.UserDto;
 import com.leetjourney.alert_service.service.AlertService;
 import com.leetjourney.alert_service.service.EmailService;
 import com.leetjourney.kafka.event.AlertingEvent;
@@ -19,15 +17,15 @@ import java.util.List;
 @Service
 public class AlertServiceImpl implements AlertService {
     private final EmailService emailService;
-    private final UserRepository userRepository;
-    private final DeviceRepository deviceRepository;
+    private final UserClient userClient;
+    private final DeviceClient deviceClient;
 
     public AlertServiceImpl(EmailService emailService,
-                            UserRepository userRepository,
-                            DeviceRepository deviceRepository) {
+                            UserClient userClient,
+                            DeviceClient deviceClient) {
         this.emailService = emailService;
-        this.userRepository = userRepository;
-        this.deviceRepository = deviceRepository;
+        this.userClient = userClient;
+        this.deviceClient = deviceClient;
     }
 
     @Override
@@ -36,20 +34,20 @@ public class AlertServiceImpl implements AlertService {
         log.info("Received alert event: {}", event);
 
         // Add more information about users and their devices
-        User user = userRepository.findById(event.getUserId())
-                .orElseThrow(() -> new UserNotFoundException("User not found"));
+        UserDto user = userClient.getUser(event.getUserId());
 
         // Send email alert
         final String subject = "Energy Usage Alert for User " + event.getUserId();
         final String message = "Alert: " + event.getMessage()
                 + "\nThreshold: " + event.getThreshold()
                 + "\nEnergy Consumed: " + event.getEnergyConsumed()
-                + "\nUser: " + user.getName() + " " + user.getSurname();
+                + "\nUser: " + user.name() + " " + user.surname();
 
         final StringBuilder builder = new StringBuilder();
         builder.append(message);
 
-        List<String> deviceNames = deviceRepository.findDeviceNamesByUserId(user.getId());
+        List<DeviceDto> devices = deviceClient.getAllDevicesForUser(user.id());
+        List<String> deviceNames = devices.stream().map(DeviceDto::name).toList();
 
         builder.append("\nDevices: ").append(deviceNames);
 
