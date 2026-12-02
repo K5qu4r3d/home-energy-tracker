@@ -13,6 +13,7 @@ import com.leetjourney.usage_service.client.UserClient;
 import com.leetjourney.usage_service.dto.DeviceDto;
 import com.leetjourney.usage_service.dto.UsageDto;
 import com.leetjourney.usage_service.dto.UserDto;
+import com.leetjourney.usage_service.mapper.DeviceMapper;
 import com.leetjourney.usage_service.model.Device;
 import com.leetjourney.usage_service.model.DeviceEnergy;
 import com.leetjourney.usage_service.service.UsageService;
@@ -32,6 +33,8 @@ import java.util.stream.Collectors;
 public class UsageServiceImpl implements UsageService {
     private final DeviceClient deviceClient;
     private final UserClient userClient;
+    private final DeviceMapper deviceMapper;
+
     @Value("${influx.bucket}")
     private String influxBucket;
 
@@ -44,10 +47,12 @@ public class UsageServiceImpl implements UsageService {
     public UsageServiceImpl(InfluxDBClient influxDBClient,
                             DeviceClient deviceClient,
                             UserClient userClient,
+                            DeviceMapper deviceMapper,
                             KafkaTemplate<String, AlertingEvent> kafkaTemplate) {
         this.influxDBClient = influxDBClient;
         this.deviceClient = deviceClient;
         this.userClient = userClient;
+        this.deviceMapper = deviceMapper;
         this.kafkaTemplate = kafkaTemplate;
     }
 
@@ -227,29 +232,13 @@ public class UsageServiceImpl implements UsageService {
         checkThresholds(userDeviceEnergyMap, userThresholdMap, userEmailMap);
     }
 
-    private List<Device> getAllDevicesForUser(Long userId) {
-        final List<DeviceDto> deviceDtos = deviceClient.getAllDevicesForUser(userId);
-
-        final List<Device> devices = new ArrayList<>();
-        for (DeviceDto deviceDto : deviceDtos) {
-            devices.add(Device.builder()
-                    .id(deviceDto.id())
-                    .name(deviceDto.name())
-                    .type(deviceDto.type())
-                    .location(deviceDto.location())
-                    .userId(deviceDto.userId())
-                    .build());
-        }
-
-        return devices;
-    }
-
     @Override
     public UsageDto getXDaysUsageForUser(Long userId, int days) {
         log.info("Getting usage for user ID {} over past {} days", userId, days);
 
         // Query InfluxDB to find out which devices belong to a given user ID
-        final List<Device> devices = getAllDevicesForUser(userId);
+        final List<DeviceDto> deviceDtos = deviceClient.getAllDevicesForUser(userId);
+        final List<Device> devices = deviceMapper.mapToEntity(deviceDtos);
 
         if (devices.isEmpty()) {
             return UsageDto.builder()
@@ -317,11 +306,11 @@ public class UsageServiceImpl implements UsageService {
             // Set aggregatedConsumption to 0.0 on error
             devices.forEach(d -> d.setEnergyConsumed(0.0));
 
-            // TODO: Convert Device list to DeviceDto list (use mapper class)
+            final List<DeviceDto> failedDeviceDtos = deviceMapper.mapToDto(devices);
 
             return UsageDto.builder()
                     .userId(userId)
-                    .devices(null)
+                    .devices(failedDeviceDtos)
                     .build();
         }
 
@@ -336,16 +325,7 @@ public class UsageServiceImpl implements UsageService {
 
         log.info("Aggregated energy consumption for user ID {}: {}", userId, aggregatedMap);
 
-        final List<DeviceDto> resultDevices = devices.stream()
-                .map(d -> DeviceDto.builder()
-                        .id(d.getId())
-                        .name(d.getName())
-                        .type(d.getType())
-                        .location(d.getLocation())
-                        .userId(d.getUserId())
-                        .energyConsumed(d.getEnergyConsumed())
-                        .build())
-                .toList();
+        final List<DeviceDto> resultDevices = deviceMapper.mapToDto(devices);
 
         return UsageDto.builder()
                 .userId(userId)
