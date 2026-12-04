@@ -2,6 +2,7 @@ package com.leetjourney.api_gateway.route;
 
 import org.springframework.cloud.gateway.server.mvc.filter.BeforeFilterFunctions;
 import org.springframework.cloud.gateway.server.mvc.filter.CircuitBreakerFilterFunctions;
+import org.springframework.cloud.gateway.server.mvc.filter.FilterFunctions;
 import org.springframework.cloud.gateway.server.mvc.handler.GatewayRouterFunctions;
 import org.springframework.cloud.gateway.server.mvc.handler.HandlerFunctions;
 import org.springframework.context.annotation.Bean;
@@ -35,6 +36,16 @@ public class InsightServiceRoutes {
                         _ -> ServerResponse.status(HttpStatus.SERVICE_UNAVAILABLE)
                                 .body("Insight service is down")
                 )
+                .build();
+    }
+
+    @Bean
+    public RouterFunction<ServerResponse> insightServiceApiDocs() {
+        return GatewayRouterFunctions.route("insight-service-api-docs")
+                .route(RequestPredicates.path("/docs/insight-service/v3/api-docs"),
+                        HandlerFunctions.http())
+                .before(BeforeFilterFunctions.uri("http://localhost:8085"))
+                .filter(FilterFunctions.setPath("/v3/api-docs"))
                 .build();
     }
 }
