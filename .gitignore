@@ -27,3 +27,4 @@ replay_pid*
 .idea/
 .env
 influxdb_data/
+volume-data/
